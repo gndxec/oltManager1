@@ -1,0 +1,141 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: olt_postgres
+    environment:
+      POSTGRES_DB: olt_manager
+      POSTGRES_USER: olt_user
+      POSTGRES_PASSWORD: olt_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      # use 5433 on the host if the default 5432 is already in use
+      - "5433:5432"
+    networks:
+      - olt_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U olt_user -d olt_manager"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: olt_redis
+    ports:
+      - "6379:6379"
+    networks:
+      - olt_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build: .
+    container_name: olt_web
+    command: >
+      sh -c "python manage.py makemigrations authentication olts traps alarms --no-input &&
+             python manage.py migrate --no-input &&
+             python manage.py runserver 0.0.0.0:8000"
+    volumes:
+      - .:/app
+    ports:
+      # change the left side if 8000 is already in use on the host
+      - "8001:8000"
+    networks:
+      - olt_network
+    environment:
+      - DEBUG=True
+      - DATABASE_URL=postgresql://olt_user:olt_password@db:5432/olt_manager
+      - SECRET_KEY=django-insecure-dev-key-change-in-production
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/swagger.json > /dev/null || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+
+  celery_worker:
+    build: .
+    container_name: olt_celery_worker
+    command: >
+      sh -c "celery -A config worker --loglevel=info --concurrency=4
+             --broker-connection-retry-on-startup=true"
+    volumes:
+      - .:/app
+    networks:
+      - olt_network
+    environment:
+      - DATABASE_URL=postgresql://olt_user:olt_password@db:5432/olt_manager
+      - SECRET_KEY=django-insecure-dev-key-change-in-production
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+
+  celery_beat:
+    build: .
+    container_name: olt_celery_beat
+    command: >
+      sh -c "python manage.py migrate --no-input &&
+             celery -A config beat --loglevel=info
+             --scheduler django_celery_beat.schedulers:DatabaseScheduler
+             --broker-connection-retry-on-startup=true"
+    volumes:
+      - .:/app
+    networks:
+      - olt_network
+    environment:
+      - DATABASE_URL=postgresql://olt_user:olt_password@db:5432/olt_manager
+      - SECRET_KEY=django-insecure-dev-key-change-in-production
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+
+  trap_listener:
+    build:
+      context: .
+      dockerfile: trap_listener/Dockerfile
+    container_name: olt_trap_listener
+    ports:
+      - "162:162/udp"
+    networks:
+      - olt_network
+    volumes:
+      - ./trap_listener:/app
+    environment:
+      - API_URL=http://web:8000
+      - LISTENER_API_TOKEN=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ0b2tlbl90eXBlIjoiYWNjZXNzIiwiZXhwIjoxNzcyMjE5ODAyLCJpYXQiOjE3NzIyMTI2MDIsImp0aSI6ImJiNjJkMDIzMjM5YjRhNzk5NmEzNjM5NjFjNWIwNTM0IiwidXNlcl9pZCI6NH0.-NTXNio-SK7nQZpDr2kg1t_s-8yjyu2w6hrMxZSjL7Q
+      - SNMP_LISTEN_HOST=0.0.0.0
+      - SNMP_LISTEN_PORT=162
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+
+networks:
+  olt_network:
+    name: olt_network
